@@ -1,0 +1,165 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- Helper Functions ---
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.token.email is string &&
+        request.auth.token.email.matches('.*@velhightech\\.com$');
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        currentUserDoc().role == 'SUPER_ADMIN' &&
+        currentUserDoc().approvalStatus == 'APPROVED';
+    }
+
+    function isWardenOf(hostelId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        currentUserDoc().role == 'WARDEN' &&
+        currentUserDoc().approvalStatus == 'APPROVED' &&
+        currentUserDoc().hostelId == hostelId;
+    }
+
+    function isApprovedStudentOf(hostelId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        currentUserDoc().role == 'STUDENT' &&
+        currentUserDoc().approvalStatus == 'APPROVED' &&
+        currentUserDoc().hostelId == hostelId;
+    }
+
+    function isValidChoice(v) {
+      return v in ['EAT', 'SKIP', 'NONE'];
+    }
+
+    function menuDoc(hostelId, date) {
+      return get(/databases/$(database)/documents/menus/$(hostelId + '_' + date)).data;
+    }
+
+    function mealChangeAllowed(field, newData, oldData, deadline) {
+      return newData[field] == oldData[field] || request.time <= deadline;
+    }
+
+    // --- Users Collection (UID as document ID) ---
+    match /users/{uid} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == uid ||
+        isSuperAdmin() ||
+        (resource.data.role == 'STUDENT' && isWardenOf(resource.data.hostelId))
+      );
+
+      // Students can self-register only as PENDING STUDENT without escalating privileges
+      allow create: if isSignedIn() &&
+        request.auth.uid == uid &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.role == 'STUDENT' &&
+        request.resource.data.approvalStatus == 'PENDING' &&
+        request.resource.data.hostelId is string &&
+        request.resource.data.name is string;
+
+      // Users cannot change their own role, hostelId, or approvalStatus.
+      // Only Super Admin can update role/hostel/approvalStatus.
+      allow update: if isSuperAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == uid &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.hostelId == resource.data.hostelId &&
+        request.resource.data.approvalStatus == resource.data.approvalStatus &&
+        request.resource.data.email == resource.data.email
+      );
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // --- Hostels Collection ---
+    match /hostels/{hostelId} {
+      // Signed-in college users can list active hostels for registration & headers
+      allow read: if isSignedIn();
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    // --- Menus Collection (deterministic ID: hostelId_YYYY-MM-DD) ---
+    match /menus/{menuId} {
+      allow read: if isSignedIn() && (
+        isSuperAdmin() ||
+        isWardenOf(resource.data.hostelId) ||
+        (resource.data.published == true && isApprovedStudentOf(resource.data.hostelId))
+      );
+
+      allow create, update: if (
+        isSuperAdmin() || isWardenOf(request.resource.data.hostelId)
+      ) &&
+      menuId == (request.resource.data.hostelId + '_' + request.resource.data.date) &&
+      request.resource.data.breakfastDeadline is timestamp &&
+      request.resource.data.lunchDeadline is timestamp &&
+      request.resource.data.snacksDeadline is timestamp &&
+      request.resource.data.dinnerDeadline is timestamp;
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // --- Selections Collection (deterministic ID: studentUid_YYYY-MM-DD) ---
+    match /selections/{selectionId} {
+      allow read: if isSignedIn() && (
+        isSuperAdmin() ||
+        resource.data.studentUid == request.auth.uid ||
+        isWardenOf(resource.data.hostelId)
+      );
+
+      allow create: if isSignedIn() &&
+        selectionId == (request.auth.uid + '_' + request.resource.data.date) &&
+        request.resource.data.studentUid == request.auth.uid &&
+        isApprovedStudentOf(request.resource.data.hostelId) &&
+        isValidChoice(request.resource.data.breakfast) &&
+        isValidChoice(request.resource.data.lunch) &&
+        isValidChoice(request.resource.data.snacks) &&
+        isValidChoice(request.resource.data.dinner) &&
+        exists(/databases/$(database)/documents/menus/$(request.resource.data.hostelId + '_' + request.resource.data.date)) &&
+        menuDoc(request.resource.data.hostelId, request.resource.data.date).published == true &&
+        (request.resource.data.breakfast == 'NONE' || request.time <= menuDoc(request.resource.data.hostelId, request.resource.data.date).breakfastDeadline) &&
+        (request.resource.data.lunch == 'NONE' || request.time <= menuDoc(request.resource.data.hostelId, request.resource.data.date).lunchDeadline) &&
+        (request.resource.data.snacks == 'NONE' || request.time <= menuDoc(request.resource.data.hostelId, request.resource.data.date).snacksDeadline) &&
+        (request.resource.data.dinner == 'NONE' || request.time <= menuDoc(request.resource.data.hostelId, request.resource.data.date).dinnerDeadline);
+
+      allow update: if isSignedIn() &&
+        selectionId == (request.auth.uid + '_' + resource.data.date) &&
+        request.resource.data.studentUid == resource.data.studentUid &&
+        request.resource.data.hostelId == resource.data.hostelId &&
+        request.resource.data.date == resource.data.date &&
+        isApprovedStudentOf(resource.data.hostelId) &&
+        isValidChoice(request.resource.data.breakfast) &&
+        isValidChoice(request.resource.data.lunch) &&
+        isValidChoice(request.resource.data.snacks) &&
+        isValidChoice(request.resource.data.dinner) &&
+        mealChangeAllowed('breakfast', request.resource.data, resource.data, menuDoc(resource.data.hostelId, resource.data.date).breakfastDeadline) &&
+        mealChangeAllowed('lunch', request.resource.data, resource.data, menuDoc(resource.data.hostelId, resource.data.date).lunchDeadline) &&
+        mealChangeAllowed('snacks', request.resource.data, resource.data, menuDoc(resource.data.hostelId, resource.data.date).snacksDeadline) &&
+        mealChangeAllowed('dinner', request.resource.data, resource.data, menuDoc(resource.data.hostelId, resource.data.date).dinnerDeadline);
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // --- Audit Logs (immutable append-only for authorized roles) ---
+    match /auditLogs/{logId} {
+      allow read: if isSuperAdmin();
+      allow create: if isSignedIn() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        (isSuperAdmin() || currentUserDoc().role == 'WARDEN' || request.resource.data.action == 'REGISTER_STUDENT');
+      allow update, delete: if false;
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

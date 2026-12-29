@@ -1,0 +1,6 @@
+{
+  "name": "Hostel Food",
+  "description": "College hostel meal selection and management app for students, wardens, and super admins with daily menus, deadlines, live Eat/Skip counts, and CSV exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
